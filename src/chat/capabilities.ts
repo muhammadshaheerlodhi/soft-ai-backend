@@ -50,6 +50,17 @@ const ACTION_LABELS: Record<string, string> = {
   post_purchase_order: "confirm purchase orders",
   delete_record: "delete records",
   update_theme_or_branding: "theme / branding",
+  approve_expense: "approve expenses",
+  create_and_post_journal_entry: "journal entries (post)",
+  create_draft_vendor_bill: "draft vendor bills",
+  post_vendor_bill: "post vendor bills",
+  create_goods_receipt_from_po: "goods receipts (draft)",
+  confirm_goods_receipt: "confirm goods receipts",
+  create_production_order: "production orders",
+  update_production_order_status: "production status",
+  create_calendar_event: "calendar events",
+  update_calendar_event: "update calendar events",
+  delete_calendar_event: "delete calendar events",
 };
 
 /**

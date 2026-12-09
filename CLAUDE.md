@@ -2,11 +2,12 @@
 
 Hono + Gemini service for Softoras Soft AI. Own git repo. Live: Render. Local tests need local Supabase only.
 
-## Phase 1 product rules (Dec 2026)
-- Soft AI may propose writes: create drafts, send Conversations email, post stock adjustments, post invoices, confirm POs, delete safe records, change theme.
-- User confirms with **Allow once** or **Allow always (this chat only)**. Grants live in `soft_ai.conversation_action_grants` keyed by `(conversation_id, user_id, action_name)` — never org-wide.
-- Soft AI **never** processes or records payments (no charge card, no payment receipt, no bank transfer as Soft AI). Do not register payment actions.
-- Soft AI never writes ERP tables itself; the ERP browser panel runs `ACTION_HANDLERS` after `/v1/actions/:id/start`.
+## Phase 1–2 product rules (Dec 2026)
+- Soft AI may propose writes: drafts, Conversations email, stock, invoice/PO/bill post, expense approve, journal (journal voucher only), GRN, production, calendar, delete safe records, theme.
+- User confirms with **Allow once** or **Allow always (this chat only)**. Grants: `soft_ai.conversation_action_grants` `(conversation_id, user_id, action_name)` — never org-wide.
+- Soft AI **never** processes or records payments (no charge card, no payment receipt, no bank transfer, no payment/receipt vouchers). Do not register payment actions.
+- Soft AI never writes ERP tables itself; the ERP panel runs `ACTION_HANDLERS` after `/v1/actions/:id/start`.
+- Migrations: `115` (grants + Phase 1 helpers), `116` (Phase 2 find/refs/record_state). Owner runs SQL manually.
 
 ## Adding a new action
 1. `src/actions/registry.ts` — definition (risk, refs, preview, undo).

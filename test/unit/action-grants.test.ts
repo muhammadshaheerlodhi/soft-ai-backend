@@ -53,6 +53,27 @@ describe("Allow once / always confirmation rules", () => {
     expect(ACTIONS.some((a) => PAYMENT_ACTION_NAMES.has(a.name))).toBe(false);
   });
 
+  it("Phase 2 ops actions are registered", () => {
+    for (const name of [
+      "approve_expense",
+      "create_and_post_journal_entry",
+      "create_draft_vendor_bill",
+      "post_vendor_bill",
+      "create_goods_receipt_from_po",
+      "confirm_goods_receipt",
+      "create_production_order",
+      "update_production_order_status",
+      "create_calendar_event",
+      "update_calendar_event",
+      "delete_calendar_event",
+    ]) {
+      expect(getAction(name), name).toBeTruthy();
+    }
+    expect(getAction("approve_expense")!.risk).toBe("high");
+    expect(getAction("create_and_post_journal_entry")!.risk).toBe("high");
+    expect(getAction("confirm_goods_receipt")!.risk).toBe("high");
+  });
+
   it("delete_record requires the module permission for that record type only", () => {
     const del = getAction("delete_record")!;
     const projectsOnly = member(["projects.edit"]);
