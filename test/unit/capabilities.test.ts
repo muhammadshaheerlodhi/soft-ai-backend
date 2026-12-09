@@ -48,8 +48,9 @@ describe('"What can you do?"', () => {
     expect(none).toContain("cannot prepare changes");
   });
 
-  it("always says what Soft AI cannot do, and no actions when they are switched off", () => {
-    expect(capabilitiesContext(member(), ON)).toContain("Cannot: send emails");
+  it("always says Soft AI cannot process payments, and no actions when they are switched off", () => {
+    expect(capabilitiesContext(member(), ON)).toMatch(/Cannot:.*payments/i);
+    expect(capabilitiesContext(member({ isOwner: true, permissions: new Set() }), ON)).toContain("emails (Conversations)");
     expect(capabilitiesContext(member(), { tools: true, actions: false })).toContain("cannot prepare changes");
   });
 });

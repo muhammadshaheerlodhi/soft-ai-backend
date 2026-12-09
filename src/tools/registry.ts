@@ -138,17 +138,21 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "find_records",
     description:
-      "Find records and their ids, needed before proposing an action (e.g. the customer and products for an invoice). Types: customer, vendor, product, employee, leave_type, leave_request (filter by employee name and status), lead, expense_account, cash_account, bank_account, project. Without a query it lists the first ones by name.",
+      "Find records and their ids, needed before proposing an action (e.g. the customer and products for an invoice). Types: customer, vendor, product, employee, leave_type, leave_request, lead, expense_account, cash_account, bank_account, project, warehouse, invoice, purchase_order. Optional status filter for leave_request / invoice / purchase_order (e.g. draft, pending). Without a query it lists the first ones by name.",
     parameters: z.object({
-      type: z.enum(["customer", "vendor", "product", "employee", "leave_type", "leave_request", "lead", "expense_account", "cash_account", "bank_account", "project"]),
+      type: z.enum([
+        "customer", "vendor", "product", "employee", "leave_type", "leave_request", "lead",
+        "expense_account", "cash_account", "bank_account", "project", "warehouse", "invoice", "purchase_order",
+      ]),
       query: z.string().max(100).optional().describe("Part of the name, number or code"),
-      status: z.enum(["pending", "approved", "rejected"]).optional().describe("leave_request only"),
+      status: z.string().max(40).optional().describe("leave_request / invoice / purchase_order status filter, e.g. pending or draft"),
       limit: z.number().int().min(1).max(20).optional(),
     }),
-    // Each type needs its own permission; the database function checks it (migration 109).
+    // Each type needs its own permission; the database function checks it (migrations 109 + 115).
     anyPermission: [
-      "crm.view", "sales.view", "purchases.view", "accounting.view", "accounting.create",
-      "inventory.view", "hr.view", "hr.create", "projects.view",
+      "crm.view", "sales.view", "sales.edit", "sales.create", "purchases.view", "purchases.edit", "purchases.create",
+      "accounting.view", "accounting.create", "inventory.view", "inventory.create", "inventory.edit",
+      "hr.view", "hr.create", "projects.view",
     ],
     sqlFunction: "tool_find_records",
     statusText: "Finding records…",

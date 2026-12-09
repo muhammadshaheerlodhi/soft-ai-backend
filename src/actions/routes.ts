@@ -30,13 +30,30 @@ const undoResultSchema = z
   })
   .strict();
 
+const startSchema = z
+  .object({
+    grant: z.enum(["once", "always"]).optional(),
+  })
+  .strict()
+  .optional();
+
 export function registerActionRoutes(v1: Hono<AppEnv>, actions: ActionService) {
   const id = (raw: string) => {
     if (!isUuid(raw)) throw new ApiError(404, "not_found", "Action not found.");
     return raw;
   };
 
-  v1.post("/actions/:id/start", async (c) => c.json(await actions.start(c.get("member"), id(c.req.param("id")))));
+  v1.post("/actions/:id/start", async (c) => {
+    let body: { grant?: "once" | "always" } | undefined;
+    try {
+      const raw = await c.req.json();
+      const parsed = startSchema.safeParse(raw ?? {});
+      if (parsed.success) body = parsed.data;
+    } catch {
+      body = undefined; // empty body = Confirm / Allow once
+    }
+    return c.json(await actions.start(c.get("member"), id(c.req.param("id")), body));
+  });
 
   v1.post("/actions/:id/result", async (c) => {
     const body = await parse(c.req.raw, resultSchema);

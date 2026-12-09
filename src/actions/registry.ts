@@ -22,17 +22,19 @@ import { can } from "../auth/permissions.js";
  *   preview             - what the confirmation card shows
  *   undo                - how it is undone, or null if it cannot be
  *
- * First batch (Oct 2026): only actions that can be undone safely. Payments,
- * posting invoices and approving expenses change the accounts and come later.
+ * Phase 1 (Dec 2026): also email send, stock post, invoice/PO post, delete,
+ * and theme/branding — always with Confirm (or chat-scoped Allow always).
+ * Payments / recording money received stay out of Soft AI forever.
  */
 
 export type RiskLevel = "low" | "medium" | "high";
 export type RefType =
   | "customer" | "vendor" | "product" | "employee" | "leave_type" | "leave_request"
-  | "lead" | "expense_account" | "cash_account" | "bank_account" | "project";
+  | "lead" | "expense_account" | "cash_account" | "bank_account" | "project"
+  | "warehouse" | "invoice" | "purchase_order" | "quotation" | "expense" | "task";
 export type RecordKind =
   | "customer" | "lead" | "invoice" | "quotation" | "purchase_order" | "expense"
-  | "leave_request" | "task" | "product";
+  | "leave_request" | "task" | "product" | "stock_adjustment" | "inbox_message" | "company_theme";
 
 export interface RefSpec {
   type: RefType;
@@ -62,7 +64,13 @@ export interface ActionDefinition<P = Record<string, unknown>> {
   name: string;
   description: string;
   parameters: z.ZodObject<z.ZodRawShape>;
+  /** Permissions that let the AI even see this action tool (OR). */
   anyPermission: string[];
+  /**
+   * Exact permission(s) required for THESE params (OR within the list).
+   * Used after args are parsed so delete_customer cannot run with only projects.edit.
+   */
+  permissionsFor?: (p: P) => string[];
   risk: RiskLevel;
   record: RecordKind;
   /** ERP page of the record afterwards. */
@@ -77,6 +85,18 @@ export interface ActionDefinition<P = Record<string, unknown>> {
   executedStatus?: (p: P) => string;
   undo: { kind: UndoKind; label: string } | null;
 }
+
+/** Module permission required to delete each Soft AI-deletable record type. */
+export const DELETE_PERMISSIONS: Record<string, string[]> = {
+  customer: ["crm.edit"],
+  lead: ["crm.edit"],
+  product: ["inventory.edit"],
+  invoice: ["sales.edit"],
+  quotation: ["sales.edit"],
+  purchase_order: ["purchases.edit"],
+  expense: ["accounting.edit"],
+  task: ["projects.edit"],
+};
 
 // ---------- shared pieces ----------
 
@@ -248,6 +268,53 @@ const createProduct = z.object({
   reorder_level: z.number().min(0).max(1_000_000).optional().describe("Defaults to 0"),
   sku: z.string().max(60).optional().describe("Leave out to let the ERP number it"),
   description: z.string().max(2000).optional(),
+});
+
+const THEME_IDS = [
+  "ocean-blue", "black-orange", "red-white", "green-white", "pink-white", "navy-gold",
+  "teal-cream", "burgundy-ivory", "cobalt-silver", "forest-moss", "charcoal-cyan",
+  "wine-blush", "indigo-night", "sand-brown", "arctic-blue", "lemon-graphite",
+  "corporate-blue", "mint-fresh", "ruby-dark", "royal-purple", "slate-minimal",
+  "sunset-orange", "emerald-classic", "midnight-violet",
+] as const;
+
+const stockLine = z.object({
+  product_id: uuid.describe("Product id from find_records type product"),
+  quantity_after: z.number().min(0).max(1_000_000_000).describe("New on-hand quantity after the adjustment"),
+  quantity_before: z.number().min(0).max(1_000_000_000).optional().describe("Current on-hand; defaults to 0 if unknown"),
+  unit_cost: money.optional(),
+});
+
+const sendConversationEmail = z.object({
+  to: z.string().trim().email().max(320),
+  contact_name: z.string().trim().min(1).max(120).describe("Name shown on the Conversations thread"),
+  subject: z.string().trim().min(1).max(200),
+  message: z.string().trim().min(1).max(20_000),
+  conversation_id: uuid.optional().describe("Existing Conversations thread id; omit to start a new one"),
+});
+
+const createAndPostStockAdjustment = z.object({
+  warehouse_id: uuid.describe("Warehouse id from find_records type warehouse"),
+  reason: z.string().trim().min(1).max(500).optional(),
+  notes: notes,
+  items: z.array(stockLine).min(1).max(50),
+});
+
+const postInvoice = z.object({
+  invoice_id: uuid.describe("Draft invoice id from find_records type invoice status draft"),
+});
+
+const postPurchaseOrder = z.object({
+  purchase_order_id: uuid.describe("Draft purchase order id from find_records type purchase_order status draft"),
+});
+
+const deleteRecord = z.object({
+  record_type: z.enum(["customer", "lead", "product", "invoice", "quotation", "purchase_order", "expense", "task"]),
+  record_id: uuid,
+});
+
+const updateThemeOrBranding = z.object({
+  theme_id: z.enum(THEME_IDS).describe("SaaS Configurator preset id, e.g. ocean-blue"),
 });
 
 function daysBetween(start: string, end: string): number {
@@ -553,6 +620,191 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
     }),
     undo: { kind: "delete", label: "Delete the product" },
   },
+  {
+    name: "send_conversation_email",
+    description:
+      "Send an email through Softoras Conversations (Resend). Needs to, contact name, subject and message. Soft AI never records or takes payments.",
+    parameters: sendConversationEmail,
+    anyPermission: ["crm.create", "sales.create"],
+    risk: "high",
+    record: "inbox_message",
+    pagePath: () => `/conversations`,
+    statusText: "Preparing the email…",
+    refs: () => [],
+    preview: (p: z.infer<typeof sendConversationEmail>) => ({
+      title: "Send email",
+      fields: optionalFields([
+        ["To", p.to],
+        ["Contact", p.contact_name],
+        ["Subject", p.subject],
+        ["Message", p.message.length > 280 ? `${p.message.slice(0, 277)}…` : p.message],
+        ["Thread", p.conversation_id ? "Existing conversation" : "New conversation"],
+      ]),
+      notes: ["Sends through Conversations. Soft AI cannot process payments."],
+      undo: null,
+    }),
+    undo: null,
+  },
+  {
+    name: "create_and_post_stock_adjustment",
+    description:
+      "Create a CONFIRMED stock adjustment that updates live warehouse quantities. Find warehouse and products with find_records first. Prefer quantity_after (new on-hand). Soft AI cannot record payments.",
+    parameters: createAndPostStockAdjustment,
+    anyPermission: ["inventory.create", "inventory.edit"],
+    risk: "high",
+    record: "stock_adjustment",
+    pagePath: (id) => `/inventory/adjustments/${id}`,
+    statusText: "Preparing the stock adjustment…",
+    refs: (p: z.infer<typeof createAndPostStockAdjustment>) => [
+      { type: "warehouse", id: p.warehouse_id },
+      ...p.items.map((i) => ({ type: "product" as const, id: i.product_id })),
+    ],
+    normalize: (p: z.infer<typeof createAndPostStockAdjustment>) => ({
+      ...p,
+      reason: p.reason ?? "Soft AI stock adjustment",
+      items: p.items.map((i) => ({
+        ...i,
+        quantity_before: i.quantity_before ?? 0,
+        unit_cost: i.unit_cost ?? 0,
+      })),
+    }),
+    preview: (p: z.infer<typeof createAndPostStockAdjustment>, ctx) => ({
+      title: "Post stock adjustment",
+      fields: optionalFields([
+        ["Warehouse", refName(ctx.refs, "warehouse", p.warehouse_id)],
+        ["Reason", p.reason ?? "Soft AI stock adjustment"],
+        ["Notes", p.notes],
+      ]),
+      lines: p.items.map((i) => ({
+        description: refName(ctx.refs, "product", i.product_id) || i.product_id,
+        quantity: i.quantity_after,
+        unitPrice: String(i.quantity_before ?? 0),
+        total: String(i.quantity_after),
+      })),
+      notes: ["Status: Confirmed — live stock quantities will change. This cannot be undone from Soft AI."],
+      undo: null,
+    }),
+    executedStatus: () => "confirmed",
+    undo: null,
+  },
+  {
+    name: "post_invoice",
+    description:
+      "Post a DRAFT customer invoice to the accounts (status Sent). Find it with find_records type invoice status draft. Soft AI cannot take or record payments.",
+    parameters: postInvoice,
+    anyPermission: ["sales.edit", "sales.create"],
+    risk: "high",
+    record: "invoice",
+    pagePath: (id) => `/sales/invoices/${id}`,
+    statusText: "Preparing to post the invoice…",
+    refs: (p: z.infer<typeof postInvoice>) => [{ type: "invoice", id: p.invoice_id }],
+    check: (p: z.infer<typeof postInvoice>, refs) => {
+      const s = ref(refs, "invoice", p.invoice_id).status;
+      return s === "draft" ? null : `This invoice is already ${s}; only draft invoices can be posted.`;
+    },
+    preview: (p: z.infer<typeof postInvoice>, ctx) => {
+      const inv = ref(ctx.refs, "invoice", p.invoice_id);
+      return {
+        title: "Post invoice",
+        fields: optionalFields([
+          ["Invoice", inv.number ?? inv.name],
+          ["Status", `${label(String(inv.status))} → Sent`],
+          ["Total", inv.total != null ? formatMoney(Number(inv.total), ctx.currency) : undefined],
+        ]),
+        notes: ["Posts the invoice to the accounts. Soft AI still cannot record a customer payment."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "sent",
+    undo: null,
+  },
+  {
+    name: "post_purchase_order",
+    description:
+      "Confirm a DRAFT purchase order (status Confirmed). Find it with find_records type purchase_order status draft.",
+    parameters: postPurchaseOrder,
+    anyPermission: ["purchases.edit", "purchases.create"],
+    risk: "high",
+    record: "purchase_order",
+    pagePath: (id) => `/purchasing/orders/${id}`,
+    statusText: "Preparing to confirm the purchase order…",
+    refs: (p: z.infer<typeof postPurchaseOrder>) => [{ type: "purchase_order", id: p.purchase_order_id }],
+    check: (p: z.infer<typeof postPurchaseOrder>, refs) => {
+      const s = ref(refs, "purchase_order", p.purchase_order_id).status;
+      return s === "draft" ? null : `This purchase order is already ${s}; only drafts can be confirmed.`;
+    },
+    preview: (p: z.infer<typeof postPurchaseOrder>, ctx) => {
+      const po = ref(ctx.refs, "purchase_order", p.purchase_order_id);
+      return {
+        title: "Confirm purchase order",
+        fields: optionalFields([
+          ["Order", po.number ?? po.name],
+          ["Status", `${label(String(po.status))} → Confirmed`],
+          ["Total", po.total != null ? formatMoney(Number(po.total), ctx.currency) : undefined],
+        ]),
+        notes: ["Marks the purchase order as confirmed. Soft AI cannot pay the vendor."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "confirmed",
+    undo: null,
+  },
+  {
+    name: "delete_record",
+    description:
+      "Delete a record Soft AI is allowed to remove: customer, lead, product, draft invoice/quotation/PO, pending expense, or task. Find the id with find_records first. Soft AI cannot delete posted accounting documents.",
+    parameters: deleteRecord,
+    anyPermission: ["crm.edit", "sales.edit", "purchases.edit", "inventory.edit", "accounting.edit", "projects.edit"],
+    permissionsFor: (p: z.infer<typeof deleteRecord>) => DELETE_PERMISSIONS[p.record_type] ?? ["__never__"],
+    risk: "high",
+    // Kind is decided at runtime from params; result() uses recordKindFor().
+    record: "product",
+    pagePath: () => `/`,
+    statusText: "Preparing the delete…",
+    refs: (p: z.infer<typeof deleteRecord>) => [{ type: p.record_type as RefType, id: p.record_id }],
+    check: (p: z.infer<typeof deleteRecord>, refs) => {
+      const info = ref(refs, p.record_type as RefType, p.record_id);
+      const s = info.status;
+      if (p.record_type === "invoice" || p.record_type === "quotation" || p.record_type === "purchase_order") {
+        if (s && s !== "draft") return `Only draft ${label(p.record_type)}s can be deleted (this one is ${s}).`;
+      }
+      if (p.record_type === "expense" && s && s !== "pending") {
+        return `Only pending expenses can be deleted (this one is ${s}).`;
+      }
+      return null;
+    },
+    preview: (p: z.infer<typeof deleteRecord>, ctx) => {
+      const info = ref(ctx.refs, p.record_type as RefType, p.record_id);
+      const name = String(info.name ?? info.number ?? p.record_id);
+      return {
+        title: `Delete ${label(p.record_type)}`,
+        fields: optionalFields([["Type", label(p.record_type)], ["Record", name], ["Status", info.status ? String(info.status) : undefined]]),
+        notes: ["This permanently removes the record (or soft-deletes it). It cannot be undone from Soft AI."],
+        undo: null,
+      };
+    },
+    undo: null,
+  },
+  {
+    name: "update_theme_or_branding",
+    description:
+      "Apply a SaaS Configurator color theme preset to this company (for example ocean-blue). Does not change payments or billing.",
+    parameters: updateThemeOrBranding,
+    anyPermission: ["settings.edit"],
+    risk: "high",
+    record: "company_theme",
+    pagePath: () => `/settings/saas`,
+    statusText: "Preparing the theme change…",
+    refs: () => [],
+    preview: (p: z.infer<typeof updateThemeOrBranding>) => ({
+      title: "Change system theme",
+      fields: optionalFields([["Theme", label(p.theme_id)]]),
+      notes: ["Applies the preset in SaaS Configurator for this company."],
+      undo: null,
+    }),
+    executedStatus: (p: z.infer<typeof updateThemeOrBranding>) => p.theme_id,
+    undo: null,
+  },
 ];
 
 function leavePreview(title: string, id: string, ctx: PreviewContext): ActionPreview {
@@ -576,6 +828,22 @@ export function actionsFor(member: MemberContext): ActionDefinition[] {
   return ACTIONS.filter((a) => a.anyPermission.some((p) => can(member, p)));
 }
 
-export function memberCanRun(member: MemberContext, action: ActionDefinition): boolean {
-  return action.anyPermission.some((p) => can(member, p));
+/** Whether the member may run this action (optionally with parsed params for permissionsFor). */
+export function memberCanRun(
+  member: MemberContext,
+  action: ActionDefinition,
+  params?: Record<string, unknown>,
+): boolean {
+  const required =
+    params && action.permissionsFor
+      ? action.permissionsFor(params)
+      : action.anyPermission;
+  if (required.includes("__never__")) return false;
+  return required.some((p) => {
+    try {
+      return can(member, p);
+    } catch {
+      return false;
+    }
+  });
 }
