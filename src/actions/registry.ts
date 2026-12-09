@@ -22,8 +22,9 @@ import { can } from "../auth/permissions.js";
  *   preview             - what the confirmation card shows
  *   undo                - how it is undone, or null if it cannot be
  *
- * Phase 1 (Dec 2026): also email send, stock post, invoice/PO post, delete,
- * and theme/branding — always with Confirm (or chat-scoped Allow always).
+ * Phase 1 (Dec 2026): email, stock post, invoice/PO post, delete, theme.
+ * Phase 2 (Dec 2026): expense approve, journal (not payment/receipt vouchers),
+ * vendor bill, GRN, production order, calendar — Confirm / Allow always.
  * Payments / recording money received stay out of Soft AI forever.
  */
 
@@ -31,10 +32,12 @@ export type RiskLevel = "low" | "medium" | "high";
 export type RefType =
   | "customer" | "vendor" | "product" | "employee" | "leave_type" | "leave_request"
   | "lead" | "expense_account" | "cash_account" | "bank_account" | "project"
-  | "warehouse" | "invoice" | "purchase_order" | "quotation" | "expense" | "task";
+  | "warehouse" | "invoice" | "purchase_order" | "quotation" | "expense" | "task"
+  | "account" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event";
 export type RecordKind =
   | "customer" | "lead" | "invoice" | "quotation" | "purchase_order" | "expense"
-  | "leave_request" | "task" | "product" | "stock_adjustment" | "inbox_message" | "company_theme";
+  | "leave_request" | "task" | "product" | "stock_adjustment" | "inbox_message" | "company_theme"
+  | "journal_entry" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event";
 
 export interface RefSpec {
   type: RefType;
@@ -315,6 +318,92 @@ const deleteRecord = z.object({
 
 const updateThemeOrBranding = z.object({
   theme_id: z.enum(THEME_IDS).describe("SaaS Configurator preset id, e.g. ocean-blue"),
+});
+
+const approveExpense = z.object({
+  expense_id: uuid.describe("Pending expense id from find_records type expense status pending"),
+});
+
+const journalLine = z.object({
+  account_id: uuid.describe("GL account id from find_records type account"),
+  description: z.string().max(500).optional(),
+  debit: money.optional().describe("Debit amount; use 0 or omit when crediting"),
+  credit: money.optional().describe("Credit amount; use 0 or omit when debiting"),
+});
+
+const createAndPostJournalEntry = z.object({
+  entry_date: isoDate.optional(),
+  description: z.string().trim().min(1).max(500),
+  lines: z.array(journalLine).min(2).max(50),
+});
+
+const createDraftVendorBill = z.object({
+  vendor_id: uuid,
+  purchase_order_id: uuid.optional(),
+  bill_date: isoDate.optional(),
+  due_date: isoDate.optional(),
+  notes: notes,
+  items: saleLines,
+});
+
+const postVendorBill = z.object({
+  vendor_bill_id: uuid.describe("Draft vendor bill id from find_records type vendor_bill status draft"),
+});
+
+const createGoodsReceiptFromPo = z.object({
+  purchase_order_id: uuid.describe("Confirmed/processing PO id from find_records type purchase_order"),
+});
+
+const confirmGoodsReceipt = z.object({
+  goods_receipt_id: uuid.describe("Draft goods receipt id from find_records type goods_receipt status draft"),
+});
+
+const createProductionOrder = z.object({
+  product_id: uuid.describe("Finished good product id"),
+  bom_id: uuid.optional().describe("Bill of materials id; when set, materials are loaded from the BOM"),
+  planned_quantity: z.number().gt(0).max(1_000_000),
+  notes: notes,
+  materials: z
+    .array(
+      z.object({
+        raw_material_id: uuid,
+        planned_quantity: z.number().gt(0).max(1_000_000),
+        unit_cost: money.optional(),
+      }),
+    )
+    .min(1)
+    .max(100)
+    .optional()
+    .describe("Required when bom_id is omitted"),
+});
+
+const updateProductionOrderStatus = z.object({
+  production_order_id: uuid,
+  status: z.enum(["confirmed", "in_progress", "completed"]).describe("Release / start / complete (not cancel)"),
+  produced_quantity: z.number().min(0).max(1_000_000).optional().describe("When completing; defaults to planned qty"),
+});
+
+const createCalendarEvent = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(2000).optional(),
+  start_time: z.string().min(1).describe("ISO datetime"),
+  end_time: z.string().min(1).describe("ISO datetime"),
+  all_day: z.boolean().optional(),
+  location: z.string().max(200).optional(),
+});
+
+const updateCalendarEvent = z.object({
+  calendar_event_id: uuid,
+  title: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2000).optional(),
+  start_time: z.string().min(1).optional(),
+  end_time: z.string().min(1).optional(),
+  all_day: z.boolean().optional(),
+  location: z.string().max(200).optional(),
+});
+
+const deleteCalendarEvent = z.object({
+  calendar_event_id: uuid,
 });
 
 function daysBetween(start: string, end: string): number {
@@ -803,6 +892,337 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
       undo: null,
     }),
     executedStatus: (p: z.infer<typeof updateThemeOrBranding>) => p.theme_id,
+    undo: null,
+  },
+  {
+    name: "approve_expense",
+    description:
+      "Approve a PENDING expense (posts it to the accounts). Find it with find_records type expense status pending. Soft AI still cannot record customer payments.",
+    parameters: approveExpense,
+    anyPermission: ["accounting.edit"],
+    risk: "high",
+    record: "expense",
+    pagePath: (id) => `/accounting/expenses/${id}`,
+    statusText: "Preparing expense approval…",
+    refs: (p: z.infer<typeof approveExpense>) => [{ type: "expense", id: p.expense_id }],
+    check: (p: z.infer<typeof approveExpense>, refs) => {
+      const s = ref(refs, "expense", p.expense_id).status;
+      return s === "pending" ? null : `This expense is already ${s}; only pending expenses can be approved.`;
+    },
+    preview: (p: z.infer<typeof approveExpense>, ctx) => {
+      const e = ref(ctx.refs, "expense", p.expense_id);
+      return {
+        title: "Approve expense",
+        fields: optionalFields([
+          ["Expense", e.number ?? e.name],
+          ["Description", e.description],
+          ["Total", e.total != null ? formatMoney(Number(e.total), ctx.currency) : undefined],
+          ["Status", "Pending → Approved"],
+        ]),
+        notes: ["Posts the expense to the accounts. Soft AI cannot take or record payments."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "approved",
+    undo: null,
+  },
+  {
+    name: "create_and_post_journal_entry",
+    description:
+      "Create and POST a balanced JOURNAL voucher (not a payment or receipt voucher). Find accounts with find_records type account. Soft AI cannot record payments.",
+    parameters: createAndPostJournalEntry,
+    anyPermission: ["accounting.create", "accounting.edit"],
+    risk: "high",
+    record: "journal_entry",
+    pagePath: (id) => `/accounting/journals/${id}`,
+    statusText: "Preparing the journal entry…",
+    refs: (p: z.infer<typeof createAndPostJournalEntry>) => p.lines.map((l) => ({ type: "account" as const, id: l.account_id })),
+    normalize: (p: z.infer<typeof createAndPostJournalEntry>, today) => ({
+      ...p,
+      entry_date: p.entry_date ?? today,
+      lines: p.lines.map((l) => ({
+        ...l,
+        debit: l.debit ?? 0,
+        credit: l.credit ?? 0,
+      })),
+    }),
+    check: (p: z.infer<typeof createAndPostJournalEntry>) => {
+      const lines = p.lines.map((l) => ({ debit: l.debit ?? 0, credit: l.credit ?? 0 }));
+      for (const l of lines) {
+        if (l.debit > 0 && l.credit > 0) return "Each line must be either a debit or a credit, not both.";
+        if (l.debit <= 0 && l.credit <= 0) return "Each line needs a debit or a credit amount.";
+      }
+      const debit = lines.reduce((s, l) => s + l.debit, 0);
+      const credit = lines.reduce((s, l) => s + l.credit, 0);
+      if (Math.abs(debit - credit) >= 0.01) return `Debits (${debit}) and credits (${credit}) must balance.`;
+      return null;
+    },
+    preview: (p: z.infer<typeof createAndPostJournalEntry>, ctx) => {
+      const debit = p.lines.reduce((s, l) => s + (l.debit ?? 0), 0);
+      return {
+        title: "Post journal entry",
+        fields: optionalFields([["Date", p.entry_date], ["Description", p.description]]),
+        lines: p.lines.map((l) => ({
+          description: refName(ctx.refs, "account", l.account_id) || l.account_id,
+          quantity: 1,
+          unitPrice: formatMoney(l.debit ?? 0, ctx.currency),
+          total: formatMoney(l.credit ?? 0, ctx.currency),
+        })),
+        totals: [
+          { label: "Total debit", value: formatMoney(debit, ctx.currency) },
+          { label: "Total credit", value: formatMoney(p.lines.reduce((s, l) => s + (l.credit ?? 0), 0), ctx.currency) },
+        ],
+        notes: ["Posted journal voucher only (not a payment/receipt). Soft AI cannot record payments."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "posted",
+    undo: null,
+  },
+  {
+    name: "create_draft_vendor_bill",
+    description: "Create a DRAFT vendor bill. Find vendor (and products) with find_records. Soft AI cannot pay the vendor.",
+    parameters: createDraftVendorBill,
+    anyPermission: ["purchases.create"],
+    risk: "medium",
+    record: "vendor_bill",
+    pagePath: (id) => `/purchasing/bills/${id}`,
+    statusText: "Preparing the vendor bill…",
+    refs: (p: z.infer<typeof createDraftVendorBill>) => [
+      { type: "vendor", id: p.vendor_id },
+      ...(p.purchase_order_id ? [{ type: "purchase_order" as const, id: p.purchase_order_id }] : []),
+      ...lineRefs(p.items),
+    ],
+    normalize: (p: z.infer<typeof createDraftVendorBill>, today, refs) => ({
+      ...p,
+      bill_date: p.bill_date ?? today,
+      items: withDescriptions(p.items, refs),
+    }),
+    check: (p: z.infer<typeof createDraftVendorBill>) => missingDescription(p.items),
+    preview: (p: z.infer<typeof createDraftVendorBill>, ctx) => ({
+      title: "Create draft vendor bill",
+      fields: optionalFields([
+        ["Vendor", refName(ctx.refs, "vendor", p.vendor_id)],
+        ["PO", p.purchase_order_id ? refName(ctx.refs, "purchase_order", p.purchase_order_id) : undefined],
+        ["Bill date", p.bill_date],
+        ["Due date", p.due_date],
+        ["Notes", p.notes],
+      ]),
+      ...linePreview(p.items, ctx.currency),
+      notes: ["Saved as draft: not posted. Soft AI cannot pay the vendor."],
+      undo: DRAFT_UNDO,
+    }),
+    executedStatus: () => "draft",
+    undo: { kind: "delete", label: "Delete the draft vendor bill" },
+  },
+  {
+    name: "post_vendor_bill",
+    description:
+      "Post a DRAFT vendor bill to the accounts (status Sent). Three-way match must pass. Soft AI cannot pay the vendor.",
+    parameters: postVendorBill,
+    anyPermission: ["purchases.edit"],
+    risk: "high",
+    record: "vendor_bill",
+    pagePath: (id) => `/purchasing/bills/${id}`,
+    statusText: "Preparing to post the vendor bill…",
+    refs: (p: z.infer<typeof postVendorBill>) => [{ type: "vendor_bill", id: p.vendor_bill_id }],
+    check: (p: z.infer<typeof postVendorBill>, refs) => {
+      const s = ref(refs, "vendor_bill", p.vendor_bill_id).status;
+      return s === "draft" ? null : `This vendor bill is already ${s}; only drafts can be posted.`;
+    },
+    preview: (p: z.infer<typeof postVendorBill>, ctx) => {
+      const b = ref(ctx.refs, "vendor_bill", p.vendor_bill_id);
+      return {
+        title: "Post vendor bill",
+        fields: optionalFields([
+          ["Bill", b.number ?? b.name],
+          ["Status", `${label(String(b.status))} → Sent`],
+          ["Total", b.total != null ? formatMoney(Number(b.total), ctx.currency) : undefined],
+        ]),
+        notes: ["Posts the bill to the accounts. Soft AI cannot record a vendor payment."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "sent",
+    undo: null,
+  },
+  {
+    name: "create_goods_receipt_from_po",
+    description: "Create a DRAFT goods receipt (GRN) from a purchase order. Confirm separately to update stock.",
+    parameters: createGoodsReceiptFromPo,
+    anyPermission: ["purchases.create"],
+    risk: "medium",
+    record: "goods_receipt",
+    pagePath: (id) => `/purchasing/receipts/${id}`,
+    statusText: "Preparing the goods receipt…",
+    refs: (p: z.infer<typeof createGoodsReceiptFromPo>) => [{ type: "purchase_order", id: p.purchase_order_id }],
+    preview: (p: z.infer<typeof createGoodsReceiptFromPo>, ctx) => ({
+      title: "Create goods receipt",
+      fields: optionalFields([["Purchase order", refName(ctx.refs, "purchase_order", p.purchase_order_id)]]),
+      notes: ["Saved as draft. Confirm the receipt to apply stock."],
+      undo: DRAFT_UNDO,
+    }),
+    executedStatus: () => "draft",
+    undo: { kind: "delete", label: "Delete the draft goods receipt" },
+  },
+  {
+    name: "confirm_goods_receipt",
+    description: "Confirm a DRAFT goods receipt — applies stock into the warehouse and updates the PO.",
+    parameters: confirmGoodsReceipt,
+    anyPermission: ["purchases.approve"],
+    risk: "high",
+    record: "goods_receipt",
+    pagePath: (id) => `/purchasing/receipts/${id}`,
+    statusText: "Preparing to confirm the goods receipt…",
+    refs: (p: z.infer<typeof confirmGoodsReceipt>) => [{ type: "goods_receipt", id: p.goods_receipt_id }],
+    check: (p: z.infer<typeof confirmGoodsReceipt>, refs) => {
+      const s = ref(refs, "goods_receipt", p.goods_receipt_id).status;
+      return s === "draft" || s === "confirmed" ? null : `Cannot confirm a goods receipt in status ${s}.`;
+    },
+    preview: (p: z.infer<typeof confirmGoodsReceipt>, ctx) => {
+      const g = ref(ctx.refs, "goods_receipt", p.goods_receipt_id);
+      return {
+        title: "Confirm goods receipt",
+        fields: optionalFields([["Receipt", g.number ?? g.name], ["Status", `${label(String(g.status))} → Confirmed`]]),
+        notes: ["Applies stock quantities. Soft AI cannot pay the vendor."],
+        undo: null,
+      };
+    },
+    executedStatus: () => "confirmed",
+    undo: null,
+  },
+  {
+    name: "create_production_order",
+    description:
+      "Create a DRAFT production order. Provide bom_id (materials loaded from BOM) or materials[]. Soft AI cannot process payments.",
+    parameters: createProductionOrder,
+    anyPermission: ["inventory.create", "inventory.edit"],
+    risk: "medium",
+    record: "production_order",
+    pagePath: (id) => `/manufacturing/orders/${id}`,
+    statusText: "Preparing the production order…",
+    refs: (p: z.infer<typeof createProductionOrder>) => [
+      { type: "product", id: p.product_id },
+      ...((p.materials ?? []).map((m) => ({ type: "product" as const, id: m.raw_material_id })) || []),
+    ],
+    check: (p: z.infer<typeof createProductionOrder>) => {
+      if (!p.bom_id && (!p.materials || p.materials.length === 0)) {
+        return "Provide bom_id or at least one materials line.";
+      }
+      return null;
+    },
+    preview: (p: z.infer<typeof createProductionOrder>, ctx) => ({
+      title: "Create production order",
+      fields: optionalFields([
+        ["Product", refName(ctx.refs, "product", p.product_id)],
+        ["Planned qty", p.planned_quantity],
+        ["BOM", p.bom_id ? "from BOM" : "manual materials"],
+        ["Notes", p.notes],
+      ]),
+      notes: ["Saved as draft. Confirm / start / complete with update_production_order_status."],
+      undo: DRAFT_UNDO,
+    }),
+    executedStatus: () => "draft",
+    undo: { kind: "delete", label: "Delete the draft production order" },
+  },
+  {
+    name: "update_production_order_status",
+    description:
+      "Move a production order to confirmed, in_progress, or completed. Completing applies stock (consume materials / produce FG).",
+    parameters: updateProductionOrderStatus,
+    anyPermission: ["inventory.edit", "inventory.create"],
+    risk: "high",
+    record: "production_order",
+    pagePath: (id) => `/manufacturing/orders/${id}`,
+    statusText: "Preparing the production status change…",
+    refs: (p: z.infer<typeof updateProductionOrderStatus>) => [{ type: "production_order", id: p.production_order_id }],
+    check: (p: z.infer<typeof updateProductionOrderStatus>, refs) => {
+      const s = String(ref(refs, "production_order", p.production_order_id).status ?? "");
+      if (s === "completed" || s === "cancelled") return `This production order is already ${s}.`;
+      return null;
+    },
+    preview: (p: z.infer<typeof updateProductionOrderStatus>, ctx) => {
+      const o = ref(ctx.refs, "production_order", p.production_order_id);
+      return {
+        title: "Update production order",
+        fields: optionalFields([
+          ["Order", o.number ?? o.name],
+          ["Status", `${label(String(o.status))} → ${label(p.status)}`],
+          ["Produced qty", p.produced_quantity],
+        ]),
+        notes: p.status === "completed" ? ["Completing applies inventory movements."] : [],
+        undo: null,
+      };
+    },
+    executedStatus: (p: z.infer<typeof updateProductionOrderStatus>) => p.status,
+    undo: null,
+  },
+  {
+    name: "create_calendar_event",
+    description: "Create a calendar event (title, start, end). Soft AI cannot process payments.",
+    parameters: createCalendarEvent,
+    anyPermission: ["crm.create", "projects.create"],
+    risk: "low",
+    record: "calendar_event",
+    pagePath: () => `/calendar`,
+    statusText: "Preparing the calendar event…",
+    refs: () => [],
+    check: (p: z.infer<typeof createCalendarEvent>) =>
+      p.end_time < p.start_time ? "The end time is before the start time." : null,
+    preview: (p: z.infer<typeof createCalendarEvent>) => ({
+      title: "Create calendar event",
+      fields: optionalFields([
+        ["Title", p.title],
+        ["Start", p.start_time],
+        ["End", p.end_time],
+        ["Location", p.location],
+        ["All day", p.all_day ? "Yes" : undefined],
+      ]),
+      notes: [],
+      undo: "Undo deletes the event",
+    }),
+    undo: { kind: "delete", label: "Delete the event" },
+  },
+  {
+    name: "update_calendar_event",
+    description: "Update an existing calendar event. Find it with find_records type calendar_event.",
+    parameters: updateCalendarEvent,
+    anyPermission: ["crm.edit", "projects.edit", "crm.create", "projects.create"],
+    risk: "medium",
+    record: "calendar_event",
+    pagePath: () => `/calendar`,
+    statusText: "Preparing the calendar update…",
+    refs: (p: z.infer<typeof updateCalendarEvent>) => [{ type: "calendar_event", id: p.calendar_event_id }],
+    preview: (p: z.infer<typeof updateCalendarEvent>, ctx) => ({
+      title: "Update calendar event",
+      fields: optionalFields([
+        ["Event", refName(ctx.refs, "calendar_event", p.calendar_event_id)],
+        ["Title", p.title],
+        ["Start", p.start_time],
+        ["End", p.end_time],
+        ["Location", p.location],
+      ]),
+      notes: [],
+      undo: null,
+    }),
+    undo: null,
+  },
+  {
+    name: "delete_calendar_event",
+    description: "Delete (soft-delete) a calendar event.",
+    parameters: deleteCalendarEvent,
+    anyPermission: ["crm.edit", "projects.edit"],
+    risk: "high",
+    record: "calendar_event",
+    pagePath: () => `/calendar`,
+    statusText: "Preparing to delete the event…",
+    refs: (p: z.infer<typeof deleteCalendarEvent>) => [{ type: "calendar_event", id: p.calendar_event_id }],
+    preview: (p: z.infer<typeof deleteCalendarEvent>, ctx) => ({
+      title: "Delete calendar event",
+      fields: optionalFields([["Event", refName(ctx.refs, "calendar_event", p.calendar_event_id)]]),
+      notes: ["Cannot be undone from Soft AI."],
+      undo: null,
+    }),
     undo: null,
   },
 ];

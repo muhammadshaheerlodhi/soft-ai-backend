@@ -187,6 +187,11 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       (params.leave_request_id as string) ??
       (params.invoice_id as string) ??
       (params.purchase_order_id as string) ??
+      (params.expense_id as string) ??
+      (params.vendor_bill_id as string) ??
+      (params.goods_receipt_id as string) ??
+      (params.production_order_id as string) ??
+      (params.calendar_event_id as string) ??
       (params.record_id as string) ??
       null
     );
@@ -394,9 +399,10 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       const kind = recordKindFor(def, row.params);
       const state = await recordState(member, kind, recordId);
       const wantStatus = def.executedStatus?.(row.params);
-      const deleteOk = def.name === "delete_record" && (!state.exists || state.deleted === true);
+      const isDeleteAction = def.name === "delete_record" || def.name === "delete_calendar_event";
+      const deleteOk = isDeleteAction && (!state.exists || state.deleted === true);
       const writeOk =
-        def.name !== "delete_record" &&
+        !isDeleteAction &&
         state.exists &&
         !state.deleted &&
         (!wantStatus || state.status === wantStatus);

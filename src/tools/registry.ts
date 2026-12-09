@@ -138,11 +138,12 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "find_records",
     description:
-      "Find records and their ids, needed before proposing an action (e.g. the customer and products for an invoice). Types: customer, vendor, product, employee, leave_type, leave_request, lead, expense_account, cash_account, bank_account, project, warehouse, invoice, purchase_order. Optional status filter for leave_request / invoice / purchase_order (e.g. draft, pending). Without a query it lists the first ones by name.",
+      "Find records and their ids before an action. Types: customer, vendor, product, employee, leave_type, leave_request, lead, expense_account, cash_account, bank_account, project, warehouse, invoice, purchase_order, account, expense, vendor_bill, goods_receipt, production_order, calendar_event. Optional status filter where relevant (draft, pending, …).",
     parameters: z.object({
       type: z.enum([
         "customer", "vendor", "product", "employee", "leave_type", "leave_request", "lead",
         "expense_account", "cash_account", "bank_account", "project", "warehouse", "invoice", "purchase_order",
+        "account", "expense", "vendor_bill", "goods_receipt", "production_order", "calendar_event",
       ]),
       query: z.string().max(100).optional().describe("Part of the name, number or code"),
       status: z.string().max(40).optional().describe("leave_request / invoice / purchase_order status filter, e.g. pending or draft"),

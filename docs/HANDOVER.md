@@ -66,6 +66,9 @@ Soft AI does not learn new ERP features by itself (on purpose: it may only see w
 ### Phase 1 actions (Dec 2026) — payments still blocked
 `send_conversation_email`, `create_and_post_stock_adjustment`, `post_invoice`, `post_purchase_order`, `delete_record`, `update_theme_or_branding` plus the original 12 draft/create actions. Migration: `db/migrations/115_soft_ai_action_grants_and_phase1.sql` (owner runs manually).
 
+### Phase 2 actions (Dec 2026) — payments still blocked
+`approve_expense`, `create_and_post_journal_entry` (journal voucher only), `create_draft_vendor_bill`, `post_vendor_bill`, `create_goods_receipt_from_po`, `confirm_goods_receipt`, `create_production_order`, `update_production_order_status`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`. Migration: `db/migrations/116_soft_ai_phase2_ops.sql`.
+
 **ERP tables Soft AI reads** (renaming / removing a column here can break Soft AI; adding columns is fine):
 organizations, organization_members, roles, permissions, role_permissions, profiles, platform_admins,
 system_settings, organization_subscriptions, subscription_plans, customers, leads, invoices, quotations,
