@@ -85,13 +85,32 @@ interface ActionRow {
 
 export const MAX_ACTIONS_PER_MESSAGE = 5;
 
+/** Soft AI must never propose or remember grants for payment processing. */
+export const PAYMENT_ACTION_NAMES = new Set([
+  "record_payment",
+  "take_payment",
+  "charge_card",
+  "process_payment",
+  "record_customer_payment",
+  "post_payment",
+]);
+
+export type ActionGrantMode = "once" | "always";
+
 /**
  * Low-risk actions run without Confirm (the user can Undo) ONLY when the user
  * asked for exactly one thing and the AI did not read any company data in this
  * reply - so text inside records (a customer note saying "create ...") can never
- * trigger a change by itself. Everything else waits for the user's Confirm.
+ * trigger a change by itself. Everything else waits for the user's Confirm
+ * (unless this chat already has Allow always for that action name).
  */
-export function needsConfirmation(turn: TurnActions, risk: RiskLevel): boolean {
+export function needsConfirmation(turn: TurnActions, risk: RiskLevel, hasAlwaysGrant = false): boolean {
+  if (hasAlwaysGrant && risk !== "high") {
+    // Always-grants may skip Confirm for low/medium. High-risk still requires
+    // an explicit Allow once/always click the first time; after "always" is
+    // saved, high-risk can also auto-run in THIS chat only.
+  }
+  if (hasAlwaysGrant) return false;
   return risk !== "low" || turn.usedReadTools || turn.proposals.length !== 1;
 }
 
@@ -163,7 +182,44 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
 
   /** The record an update/decision action works on (create actions: null = new record). */
   function targetId(params: Record<string, unknown>): string | null {
-    return (params.lead_id as string) ?? (params.leave_request_id as string) ?? null;
+    return (
+      (params.lead_id as string) ??
+      (params.leave_request_id as string) ??
+      (params.invoice_id as string) ??
+      (params.purchase_order_id as string) ??
+      (params.record_id as string) ??
+      null
+    );
+  }
+
+  function recordKindFor(def: ActionDefinition, params: Record<string, unknown>): RecordKind {
+    if (def.name === "delete_record" && typeof params.record_type === "string") {
+      return params.record_type as RecordKind;
+    }
+    return def.record;
+  }
+
+  async function hasAlwaysGrant(member: MemberContext, conversationId: string, actionName: string): Promise<boolean> {
+    if (PAYMENT_ACTION_NAMES.has(actionName)) return false;
+    const [row] = await sql<{ id: string }[]>`
+      select id from soft_ai.conversation_action_grants
+       where conversation_id = ${conversationId}
+         and organization_id = ${member.organizationId}
+         and user_id = ${member.userId}
+         and action_name = ${actionName}
+         and mode = 'always'
+       limit 1`;
+    return Boolean(row);
+  }
+
+  async function saveAlwaysGrant(member: MemberContext, conversationId: string, actionName: string): Promise<void> {
+    if (PAYMENT_ACTION_NAMES.has(actionName)) return;
+    await sql`
+      insert into soft_ai.conversation_action_grants
+        (conversation_id, organization_id, user_id, action_name, mode)
+      values (${conversationId}, ${member.organizationId}, ${member.userId}, ${actionName}, 'always')
+      on conflict (conversation_id, user_id, action_name)
+      do update set mode = 'always'`;
   }
 
   return {
@@ -173,6 +229,9 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
     /** Called for each action the AI asks for during a reply. Never throws. */
     async propose(member: MemberContext, call: ToolCall, turn: TurnActions): Promise<ToolResult> {
       const fail = (error: string, message: string): ToolResult => ({ id: call.id, name: call.name, ok: false, response: { error, message } });
+      if (PAYMENT_ACTION_NAMES.has(call.name)) {
+        return fail("forbidden", "Soft AI cannot process or record payments. Use Softoras Billing or Accounting for that.");
+      }
       const def = getAction(call.name);
       if (!def) return fail("unknown_action", `There is no action called ${call.name}.`);
       if (!memberCanRun(member, def)) return fail("forbidden", "The user's role does not allow this action.");
@@ -183,6 +242,10 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
         return fail("invalid_argument", `${issue?.path.join(".") || "arguments"}: ${issue?.message ?? "invalid"}`);
+      }
+      // Param-specific permissions (e.g. delete_record needs the module for THAT record type).
+      if (!memberCanRun(member, def, parsed.data as Record<string, unknown>)) {
+        return fail("forbidden", "The user's role does not allow this action for that record type.");
       }
       try {
         turn.today ??= await orgToday(member.organizationId);
@@ -226,7 +289,8 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
     async persist(member: MemberContext, conversationId: string, messageId: string, turn: TurnActions): Promise<ActionCard[]> {
       const cards: ActionCard[] = [];
       for (const p of turn.proposals) {
-        const confirm = needsConfirmation(turn, p.def.risk);
+        const granted = await hasAlwaysGrant(member, conversationId, p.def.name);
+        const confirm = needsConfirmation(turn, p.def.risk, granted);
         const previousStatus =
           p.def.undo?.kind === "restore_status" ? String(ref(p.refs, p.def.refs(p.params)[0]!.type, targetId(p.params)).status ?? "") || null : null;
         const [row] = await sql<ActionRow[]>`
@@ -262,8 +326,11 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       return out;
     },
 
-    /** Confirm (or auto-run): re-check everything, claim it, return what to run. */
-    async start(member: MemberContext, id: string): Promise<ActionRun> {
+    /**
+     * Confirm (or auto-run): re-check everything, claim it, return what to run.
+     * Optional grant: "once" = this action only; "always" = same action_name in this chat.
+     */
+    async start(member: MemberContext, id: string, opts?: { grant?: ActionGrantMode }): Promise<ActionRun> {
       const row = await getRow(member, id);
       if (row.status !== "proposed") throw new ApiError(409, "conflict", "This action was already handled.");
       if (new Date(row.expires_at) < new Date()) {
@@ -272,7 +339,8 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       }
       const def = getAction(row.action_name);
       if (!def) throw new ApiError(409, "conflict", "This action is no longer available.");
-      if (!memberCanRun(member, def)) throw new ApiError(403, "forbidden", "Your role does not allow this action.");
+      if (PAYMENT_ACTION_NAMES.has(def.name)) throw new ApiError(403, "forbidden", "Soft AI cannot process or record payments.");
+      if (!memberCanRun(member, def, row.params)) throw new ApiError(403, "forbidden", "Your role does not allow this action.");
 
       // The records may have changed since the proposal (deleted, already approved...).
       let refs: RefInfo;
@@ -290,10 +358,17 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
         throw new ApiError(409, "conflict", `This action can no longer run: ${problem}`);
       }
 
+      if (opts?.grant === "always") {
+        const [action] = await sql<{ conversation_id: string }[]>`
+          select conversation_id from soft_ai.actions
+           where id = ${id} and organization_id = ${member.organizationId} and user_id = ${member.userId}`;
+        if (action?.conversation_id) await saveAlwaysGrant(member, action.conversation_id, def.name);
+      }
+
       // Claim it: only one Confirm can ever win.
       const claimed = await sql`update soft_ai.actions set status = 'confirmed' where id = ${id} and status = 'proposed' returning id`;
       if (claimed.length === 0) throw new ApiError(409, "conflict", "This action was already handled.");
-      return { id, name: def.name, record: def.record, params: row.params, context: refs };
+      return { id, name: def.name, record: recordKindFor(def, row.params), params: row.params, context: refs };
     },
 
     /** The panel ran it. Record the outcome - "executed" only after checking the ERP. */
@@ -316,10 +391,17 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       const recordId = body.recordId;
       if (!recordId || (expected && recordId !== expected)) return markFailed("The ERP did not return the record.");
 
-      const state = await recordState(member, def.record, recordId);
+      const kind = recordKindFor(def, row.params);
+      const state = await recordState(member, kind, recordId);
       const wantStatus = def.executedStatus?.(row.params);
-      if (!state.exists || state.deleted || (wantStatus && state.status !== wantStatus)) {
-        deps.log.warn({ actionId: id, state }, "action reported done but the record does not match");
+      const deleteOk = def.name === "delete_record" && (!state.exists || state.deleted === true);
+      const writeOk =
+        def.name !== "delete_record" &&
+        state.exists &&
+        !state.deleted &&
+        (!wantStatus || state.status === wantStatus);
+      if (!deleteOk && !writeOk) {
+        deps.log.warn({ actionId: id, state, kind }, "action reported done but the record does not match");
         return markFailed("The change could not be confirmed in the ERP.");
       }
 

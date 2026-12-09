@@ -44,6 +44,12 @@ const ACTION_LABELS: Record<string, string> = {
   approve_leave_request: "leave approvals",
   create_task: "tasks",
   create_product: "products",
+  send_conversation_email: "emails (Conversations)",
+  create_and_post_stock_adjustment: "stock adjustments (post qty)",
+  post_invoice: "post invoices",
+  post_purchase_order: "confirm purchase orders",
+  delete_record: "delete records",
+  update_theme_or_branding: "theme / branding",
 };
 
 /**
@@ -62,10 +68,10 @@ export function capabilitiesContext(member: MemberContext, enabled: { tools: boo
       ? `- Read this company's live numbers and records: ${data.join(", ")}.`
       : "- (This user's role cannot read company numbers through Soft AI.)",
     actions.length
-      ? `- Prepare changes for the user to confirm (with Undo): ${actions.join(", ")}. Never done without their Confirm.`
+      ? `- Prepare changes for Allow once / Allow always (this chat only), with Undo when available: ${actions.join(", ")}. Never done without their OK (unless they already chose Allow always for that action in this chat).`
       : "- (This user's role cannot prepare changes through Soft AI.)",
     "- General help: write or improve emails, messages and descriptions; maths and calculations; explain business ideas; plan and brainstorm.",
-    "- Cannot: send emails, take or record payments, post invoices or delete records.",
+    "- Cannot: take, charge or record payments (card / bank / payment receipts). Guide the user to Billing or Accounting for payments.",
     "</soft_ai_capabilities>",
   ];
   return lines.join("\n");

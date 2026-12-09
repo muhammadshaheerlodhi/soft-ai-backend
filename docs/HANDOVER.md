@@ -60,7 +60,11 @@ Soft AI does not learn new ERP features by itself (on purpose: it may only see w
 | Soft AI explains / opens a new page | Add the page to the ERP menu (`navigation.ts`) and page guide (`module-instructions.ts`) as usual, then run the knowledge command (step 8). No Soft AI code. |
 | Soft AI answers from new data | Add a SQL function in a new migration (copy a `tool_*` function from `107_soft_ai_read_tools.sql`, keep the permission check) and register it in `src/tools/registry.ts` (name, description, permission, page). Add a test in `test/integration/tools.test.ts`. |
 | Soft AI does something new | Add an entry in `src/actions/registry.ts` (copy an existing one) and its handler in the ERP `src/features/soft-ai/lib/action-handlers.ts`, which calls the ERP's own service. Add a test in `test/integration/actions.test.ts`. |
+| Allow once / Allow always | Chat-scoped grants in `soft_ai.conversation_action_grants` (migration `115`). Never org-wide. Never for payments. |
 | Better AI | Change `GEMINI_CHAT_MODEL` (setting, no code). |
+
+### Phase 1 actions (Dec 2026) — payments still blocked
+`send_conversation_email`, `create_and_post_stock_adjustment`, `post_invoice`, `post_purchase_order`, `delete_record`, `update_theme_or_branding` plus the original 12 draft/create actions. Migration: `db/migrations/115_soft_ai_action_grants_and_phase1.sql` (owner runs manually).
 
 **ERP tables Soft AI reads** (renaming / removing a column here can break Soft AI; adding columns is fine):
 organizations, organization_members, roles, permissions, role_permissions, profiles, platform_admins,
