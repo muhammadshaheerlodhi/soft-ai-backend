@@ -27,7 +27,8 @@ const envSchema = z
     // Model names change over time, so they are settings, not code.
     GEMINI_CHAT_MODEL: z.string().min(1).default("gemini-3.5-flash-lite"),
     GEMINI_THINKING_LEVEL: z.enum(["MINIMAL", "LOW", "MEDIUM", "HIGH", "DEFAULT"]).default("MINIMAL"),
-    AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300_000).default(60_000),
+    // 90s: email + find_records + invoice PDF prep often needs more than one tool round.
+    AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300_000).default(90_000),
     AI_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(16).max(8192).default(1024),
 
     // Knowledge base (step 6)
@@ -42,7 +43,7 @@ const envSchema = z
     // Company-data tools (step 7): AI rounds per question (tool rounds + final answer).
     // 4 = look up records, propose an action, (one spare), answer.
     TOOLS_ENABLED: z.enum(["true", "false"]).default("true"),
-    TOOLS_MAX_ROUNDS: z.coerce.number().int().min(2).max(5).default(4),
+    TOOLS_MAX_ROUNDS: z.coerce.number().int().min(2).max(6).default(5),
     // Actions (step 8): proposals the user confirms; minutes the Undo button stays
     ACTIONS_ENABLED: z.enum(["true", "false"]).default("true"),
     ACTION_UNDO_MINUTES: z.coerce.number().int().min(1).max(24 * 60).default(10),

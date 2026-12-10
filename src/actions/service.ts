@@ -64,6 +64,8 @@ export interface TurnActions {
   proposals: { def: ActionDefinition; params: Record<string, unknown>; preview: ActionPreview; refs: RefInfo }[];
   /** Did the AI read company data in this reply? (Then every action needs Confirm.) */
   usedReadTools: boolean;
+  /** Soft AI chat id — used to honour Allow always while proposing. */
+  conversationId?: string;
   today?: { today: string; currency: string };
 }
 
@@ -105,11 +107,8 @@ export type ActionGrantMode = "once" | "always";
  * (unless this chat already has Allow always for that action name).
  */
 export function needsConfirmation(turn: TurnActions, risk: RiskLevel, hasAlwaysGrant = false): boolean {
-  if (hasAlwaysGrant && risk !== "high") {
-    // Always-grants may skip Confirm for low/medium. High-risk still requires
-    // an explicit Allow once/always click the first time; after "always" is
-    // saved, high-risk can also auto-run in THIS chat only.
-  }
+  // After Allow always for this action name in THIS chat, skip Confirm (including high-risk).
+  // First time still needs an explicit click so the grant can be saved.
   if (hasAlwaysGrant) return false;
   return risk !== "low" || turn.usedReadTools || turn.proposals.length !== 1;
 }
@@ -192,6 +191,8 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       (params.goods_receipt_id as string) ??
       (params.production_order_id as string) ??
       (params.calendar_event_id as string) ??
+      (params.task_id as string) ??
+      (params.project_id as string) ??
       (params.record_id as string) ??
       null
     );
@@ -206,25 +207,35 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
 
   async function hasAlwaysGrant(member: MemberContext, conversationId: string, actionName: string): Promise<boolean> {
     if (PAYMENT_ACTION_NAMES.has(actionName)) return false;
-    const [row] = await sql<{ id: string }[]>`
-      select id from soft_ai.conversation_action_grants
-       where conversation_id = ${conversationId}
-         and organization_id = ${member.organizationId}
-         and user_id = ${member.userId}
-         and action_name = ${actionName}
-         and mode = 'always'
-       limit 1`;
-    return Boolean(row);
+    try {
+      const [row] = await sql<{ id: string }[]>`
+        select id from soft_ai.conversation_action_grants
+         where conversation_id = ${conversationId}
+           and organization_id = ${member.organizationId}
+           and user_id = ${member.userId}
+           and action_name = ${actionName}
+           and mode = 'always'
+         limit 1`;
+      return Boolean(row);
+    } catch (err) {
+      // Migration 115 not applied yet — treat as no grant (never fail the proposal).
+      deps.log.warn({ err, conversationId, actionName }, "could not read action grants");
+      return false;
+    }
   }
 
   async function saveAlwaysGrant(member: MemberContext, conversationId: string, actionName: string): Promise<void> {
     if (PAYMENT_ACTION_NAMES.has(actionName)) return;
-    await sql`
-      insert into soft_ai.conversation_action_grants
-        (conversation_id, organization_id, user_id, action_name, mode)
-      values (${conversationId}, ${member.organizationId}, ${member.userId}, ${actionName}, 'always')
-      on conflict (conversation_id, user_id, action_name)
-      do update set mode = 'always'`;
+    try {
+      await sql`
+        insert into soft_ai.conversation_action_grants
+          (conversation_id, organization_id, user_id, action_name, mode)
+        values (${conversationId}, ${member.organizationId}, ${member.userId}, ${actionName}, 'always')
+        on conflict (conversation_id, user_id, action_name)
+        do update set mode = 'always'`;
+    } catch (err) {
+      deps.log.warn({ err, conversationId, actionName }, "could not save Allow always grant");
+    }
   }
 
   return {
@@ -259,9 +270,17 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
         const problem = def.check?.(params, refs);
         if (problem) return fail("invalid_argument", problem);
         const preview = def.preview(params, { refs, currency: turn.today.currency });
+        // Honour Allow always already saved for this chat + action (same rule as persist()).
+        const granted = turn.conversationId
+          ? await hasAlwaysGrant(member, turn.conversationId, def.name)
+          : false;
         // Will it run straight away? (Final decision when the reply ends - see needsConfirmation;
         // only a second proposal in the same reply can still change it to "needs Confirm".)
-        const runsNow = !needsConfirmation({ ...turn, proposals: [...turn.proposals, { def, params, preview, refs }] }, def.risk);
+        const runsNow = !needsConfirmation(
+          { ...turn, proposals: [...turn.proposals, { def, params, preview, refs }] },
+          def.risk,
+          granted,
+        );
         turn.proposals.push({ def, params, preview, refs });
         return {
           id: call.id,
@@ -271,13 +290,15 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
             ? {
                 status: "will_save_after_your_reply",
                 summary: preview.title,
-                note: "It is saved right after your reply, and the user can undo it for a few minutes. Say in one sentence what is being saved. Do not ask them to confirm.",
+                note: granted
+                  ? "This chat already has Allow always for this action. It runs right after your reply. Say in one sentence what will be saved. Do not ask them to confirm again."
+                  : "It is saved right after your reply, and the user can undo it for a few minutes. Say in one sentence what is being saved. Do not ask them to confirm.",
               }
             : {
                 status: "proposed",
                 summary: preview.title,
                 note:
-                  "NOT done yet. The user sees a card with these details and must press Confirm. Tell the user briefly what you prepared and ask them to check and confirm it. Never say it is done.",
+                  "NOT done yet. The user sees a card with these details and must choose Allow once or Allow always (this chat). Tell the user briefly what you prepared and ask them to check the card. Never say it is done.",
               },
         };
       } catch (err) {

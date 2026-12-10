@@ -61,6 +61,11 @@ const ACTION_LABELS: Record<string, string> = {
   create_calendar_event: "calendar events",
   update_calendar_event: "update calendar events",
   delete_calendar_event: "delete calendar events",
+  add_conversation_note: "conversation notes",
+  update_task_status: "task status",
+  update_task: "update tasks",
+  update_project_status: "project status",
+  mark_attendance: "mark attendance",
 };
 
 /**

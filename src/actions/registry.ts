@@ -25,7 +25,8 @@ import { can } from "../auth/permissions.js";
  * Phase 1 (Dec 2026): email, stock post, invoice/PO post, delete, theme.
  * Phase 2 (Dec 2026): expense approve, journal (not payment/receipt vouchers),
  * vendor bill, GRN, production order, calendar — Confirm / Allow always.
- * Payments / recording money received stay out of Soft AI forever.
+ * Phase 3 (Dec 2026): Conversations note, task/project updates, attendance mark,
+ * invoice PDF attach on email. Payments / recording money received stay out forever.
  */
 
 export type RiskLevel = "low" | "medium" | "high";
@@ -33,11 +34,13 @@ export type RefType =
   | "customer" | "vendor" | "product" | "employee" | "leave_type" | "leave_request"
   | "lead" | "expense_account" | "cash_account" | "bank_account" | "project"
   | "warehouse" | "invoice" | "purchase_order" | "quotation" | "expense" | "task"
-  | "account" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event";
+  | "account" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event"
+  | "inbox_conversation";
 export type RecordKind =
   | "customer" | "lead" | "invoice" | "quotation" | "purchase_order" | "expense"
   | "leave_request" | "task" | "product" | "stock_adjustment" | "inbox_message" | "company_theme"
-  | "journal_entry" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event";
+  | "journal_entry" | "vendor_bill" | "goods_receipt" | "production_order" | "calendar_event"
+  | "project" | "attendance";
 
 export interface RefSpec {
   type: RefType;
@@ -294,6 +297,42 @@ const sendConversationEmail = z.object({
   subject: z.string().trim().min(1).max(200),
   message: z.string().trim().min(1).max(20_000),
   conversation_id: uuid.optional().describe("Existing Conversations thread id; omit to start a new one"),
+  attach_invoice_id: uuid
+    .optional()
+    .describe(
+      "Optional invoice id from find_records type invoice. Softoras builds the PDF server-side and attaches it. Never invent file bytes or URLs.",
+    ),
+});
+
+const addConversationNote = z.object({
+  conversation_id: uuid.describe("Conversations thread id from find_records type inbox_conversation"),
+  note: z.string().trim().min(1).max(20_000),
+});
+
+const updateTaskStatus = z.object({
+  task_id: uuid.describe("Task id from find_records type task"),
+  status: z.enum(["to_do", "in_progress", "review", "completed"]),
+});
+
+const updateTask = z.object({
+  task_id: uuid.describe("Task id from find_records type task"),
+  title: z.string().trim().min(1).max(200).optional(),
+  status: z.enum(["to_do", "in_progress", "review", "completed"]).optional(),
+  priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
+  due_date: isoDate.optional(),
+  assigned_employee_id: uuid.optional().describe("Employee id from find_records type employee"),
+});
+
+const updateProjectStatus = z.object({
+  project_id: uuid.describe("Project id from find_records type project"),
+  status: z.enum(["planning", "active", "on_hold", "completed", "cancelled"]),
+});
+
+const markAttendance = z.object({
+  employee_id: uuid.describe("Employee id from find_records type employee"),
+  attendance_date: isoDate.describe("Date to mark (YYYY-MM-DD)"),
+  status: z.enum(["present", "absent", "late", "half_day", "leave"]),
+  notes: z.string().trim().max(500).optional(),
 });
 
 const createAndPostStockAdjustment = z.object({
@@ -712,15 +751,26 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
   {
     name: "send_conversation_email",
     description:
-      "Send an email through Softoras Conversations (Resend). Needs to, contact name, subject and message. Soft AI never records or takes payments.",
+      "Send an email through Softoras Conversations (Resend). Needs to, contact name, subject and message. Optional attach_invoice_id attaches that invoice as a PDF (Softoras builds the file; never invent URLs or bytes). Soft AI never records or takes payments.",
     parameters: sendConversationEmail,
     anyPermission: ["crm.create", "sales.create"],
     risk: "high",
     record: "inbox_message",
     pagePath: () => `/conversations`,
     statusText: "Preparing the email…",
-    refs: () => [],
-    preview: (p: z.infer<typeof sendConversationEmail>) => ({
+    refs: (p: z.infer<typeof sendConversationEmail>) => [
+      ...(p.conversation_id ? [{ type: "inbox_conversation" as const, id: p.conversation_id }] : []),
+      ...(p.attach_invoice_id ? [{ type: "invoice" as const, id: p.attach_invoice_id }] : []),
+    ],
+    check: (p: z.infer<typeof sendConversationEmail>, refs) => {
+      if (!p.attach_invoice_id) return null;
+      const inv = ref(refs, "invoice", p.attach_invoice_id);
+      if (!inv?.id && !inv?.number && !inv?.name) {
+        return "Invoice not found in this company. Use find_records type invoice first.";
+      }
+      return null;
+    },
+    preview: (p: z.infer<typeof sendConversationEmail>, ctx) => ({
       title: "Send email",
       fields: optionalFields([
         ["To", p.to],
@@ -728,8 +778,17 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
         ["Subject", p.subject],
         ["Message", p.message.length > 280 ? `${p.message.slice(0, 277)}…` : p.message],
         ["Thread", p.conversation_id ? "Existing conversation" : "New conversation"],
+        [
+          "Attachment",
+          p.attach_invoice_id
+            ? `Invoice PDF (${refName(ctx.refs, "invoice", p.attach_invoice_id) || p.attach_invoice_id})`
+            : undefined,
+        ],
       ]),
-      notes: ["Sends through Conversations. Soft AI cannot process payments."],
+      notes: [
+        "Sends through Conversations. Soft AI cannot process payments.",
+        ...(p.attach_invoice_id ? ["Softoras will generate the invoice PDF and attach it (no file upload from the AI)."] : []),
+      ],
       undo: null,
     }),
     undo: null,
@@ -897,17 +956,24 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
   {
     name: "approve_expense",
     description:
-      "Approve a PENDING expense (posts it to the accounts). Find it with find_records type expense status pending. Soft AI still cannot record customer payments.",
+      "Approve a PENDING expense (posts it to the accounts). Find it with find_records type expense status pending. Soft AI still cannot record customer payments. Note: approving may reduce cash/bank when the expense has a payment method set.",
     parameters: approveExpense,
-    anyPermission: ["accounting.edit"],
+    // Matches ERP expenseService + erp_post_document (approve action).
+    anyPermission: ["accounting.approve"],
     risk: "high",
     record: "expense",
     pagePath: (id) => `/accounting/expenses/${id}`,
     statusText: "Preparing expense approval…",
     refs: (p: z.infer<typeof approveExpense>) => [{ type: "expense", id: p.expense_id }],
     check: (p: z.infer<typeof approveExpense>, refs) => {
-      const s = ref(refs, "expense", p.expense_id).status;
-      return s === "pending" ? null : `This expense is already ${s}; only pending expenses can be approved.`;
+      const e = ref(refs, "expense", p.expense_id);
+      if (e.status !== "pending") return `This expense is already ${e.status}; only pending expenses can be approved.`;
+      const method = String(e.payment_method ?? "cash");
+      if (method === "cash" && !e.cash_account_id) return "This expense has no cash account; set one in Accounting before approving.";
+      if ((method === "bank" || method === "card" || method === "cheque") && !e.bank_account_id) {
+        return "This expense has no bank account; set one in Accounting before approving.";
+      }
+      return null;
     },
     preview: (p: z.infer<typeof approveExpense>, ctx) => {
       const e = ref(ctx.refs, "expense", p.expense_id);
@@ -919,7 +985,9 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
           ["Total", e.total != null ? formatMoney(Number(e.total), ctx.currency) : undefined],
           ["Status", "Pending → Approved"],
         ]),
-        notes: ["Posts the expense to the accounts. Soft AI cannot take or record payments."],
+        notes: [
+          "Posts the expense to the accounts. If cash/bank is set on the expense, that balance is reduced (ERP posting). Soft AI still cannot take card payments or record customer receipts.",
+        ],
         undo: null,
       };
     },
@@ -1221,6 +1289,148 @@ export const ACTIONS: ActionDefinition<any>[] = [ // eslint-disable-line @typesc
       title: "Delete calendar event",
       fields: optionalFields([["Event", refName(ctx.refs, "calendar_event", p.calendar_event_id)]]),
       notes: ["Cannot be undone from Soft AI."],
+      undo: null,
+    }),
+    undo: null,
+  },
+  // ---- Phase 3: Conversations note, tasks/projects, attendance ----
+  {
+    name: "add_conversation_note",
+    description:
+      "Save an internal note on a Conversations thread (not sent to the contact). Find the thread with find_records type inbox_conversation.",
+    parameters: addConversationNote,
+    anyPermission: ["crm.create", "crm.edit"],
+    risk: "low",
+    record: "inbox_message",
+    pagePath: () => `/conversations`,
+    statusText: "Preparing the conversation note…",
+    refs: (p: z.infer<typeof addConversationNote>) => [{ type: "inbox_conversation", id: p.conversation_id }],
+    preview: (p: z.infer<typeof addConversationNote>, ctx) => ({
+      title: "Add conversation note",
+      fields: optionalFields([
+        ["Conversation", refName(ctx.refs, "inbox_conversation", p.conversation_id)],
+        ["Note", p.note.length > 280 ? `${p.note.slice(0, 277)}…` : p.note],
+      ]),
+      notes: ["Internal only — not emailed or texted to the contact."],
+      undo: "Undo deletes the note",
+    }),
+    undo: { kind: "delete", label: "Delete the note" },
+  },
+  {
+    name: "update_task_status",
+    description: "Change a task status (to_do, in_progress, review, completed). Find it with find_records type task.",
+    parameters: updateTaskStatus,
+    anyPermission: ["projects.edit"],
+    risk: "low",
+    record: "task",
+    pagePath: () => `/projects/tasks`,
+    statusText: "Preparing the task status change…",
+    refs: (p: z.infer<typeof updateTaskStatus>) => [{ type: "task", id: p.task_id }],
+    check: (p: z.infer<typeof updateTaskStatus>, refs) =>
+      ref(refs, "task", p.task_id).status === p.status ? `The task is already "${p.status}".` : null,
+    preview: (p: z.infer<typeof updateTaskStatus>, ctx) => {
+      const t = ref(ctx.refs, "task", p.task_id);
+      return {
+        title: "Update task status",
+        fields: optionalFields([
+          ["Task", t.name],
+          ["From", t.status],
+          ["To", label(p.status)],
+        ]),
+        notes: [],
+        undo: "Undo restores the previous status",
+      };
+    },
+    executedStatus: (p: z.infer<typeof updateTaskStatus>) => p.status,
+    undo: { kind: "restore_status", label: "Restore previous task status" },
+  },
+  {
+    name: "update_task",
+    description:
+      "Update a task title, status, priority, due date and/or assignee. Find the task and employee with find_records. Soft AI cannot process payments.",
+    parameters: updateTask,
+    anyPermission: ["projects.edit"],
+    risk: "medium",
+    record: "task",
+    pagePath: () => `/projects/tasks`,
+    statusText: "Preparing the task update…",
+    refs: (p: z.infer<typeof updateTask>) => [
+      { type: "task", id: p.task_id },
+      ...(p.assigned_employee_id ? [{ type: "employee" as const, id: p.assigned_employee_id }] : []),
+    ],
+    check: (p: z.infer<typeof updateTask>) => {
+      if (!p.title && !p.status && !p.priority && !p.due_date && !p.assigned_employee_id) {
+        return "Provide at least one field to change (title, status, priority, due_date, assigned_employee_id).";
+      }
+      return null;
+    },
+    preview: (p: z.infer<typeof updateTask>, ctx) => ({
+      title: "Update task",
+      fields: optionalFields([
+        ["Task", refName(ctx.refs, "task", p.task_id)],
+        ["Title", p.title],
+        ["Status", p.status ? label(p.status) : undefined],
+        ["Priority", p.priority ? label(p.priority) : undefined],
+        ["Due date", p.due_date],
+        ["Assignee", p.assigned_employee_id ? refName(ctx.refs, "employee", p.assigned_employee_id) : undefined],
+      ]),
+      notes: [],
+      undo: null,
+    }),
+    undo: null,
+  },
+  {
+    name: "update_project_status",
+    description: "Change a project status (planning, active, on_hold, completed, cancelled). Find it with find_records type project.",
+    parameters: updateProjectStatus,
+    anyPermission: ["projects.edit"],
+    risk: "medium",
+    record: "project",
+    pagePath: (id) => `/projects/${id}`,
+    statusText: "Preparing the project status change…",
+    refs: (p: z.infer<typeof updateProjectStatus>) => [{ type: "project", id: p.project_id }],
+    check: (p: z.infer<typeof updateProjectStatus>, refs) =>
+      ref(refs, "project", p.project_id).status === p.status ? `The project is already "${p.status}".` : null,
+    preview: (p: z.infer<typeof updateProjectStatus>, ctx) => {
+      const proj = ref(ctx.refs, "project", p.project_id);
+      return {
+        title: "Update project status",
+        fields: optionalFields([
+          ["Project", proj.name ?? proj.number],
+          ["From", proj.status],
+          ["To", label(p.status)],
+        ]),
+        notes: [],
+        undo: "Undo restores the previous status",
+      };
+    },
+    executedStatus: (p: z.infer<typeof updateProjectStatus>) => p.status,
+    undo: { kind: "restore_status", label: "Restore previous project status" },
+  },
+  {
+    name: "mark_attendance",
+    description:
+      "Mark one employee's attendance for a date (present, absent, late, half_day, leave). Manual override — Soft AI cannot clock in via GPS/selfie.",
+    parameters: markAttendance,
+    anyPermission: ["hr.edit", "hr.create"],
+    risk: "medium",
+    record: "attendance",
+    pagePath: () => `/hr/attendance`,
+    statusText: "Preparing attendance…",
+    refs: (p: z.infer<typeof markAttendance>) => [{ type: "employee", id: p.employee_id }],
+    normalize: (p: z.infer<typeof markAttendance>, today) => ({
+      ...p,
+      attendance_date: p.attendance_date ?? today,
+    }),
+    preview: (p: z.infer<typeof markAttendance>, ctx) => ({
+      title: "Mark attendance",
+      fields: optionalFields([
+        ["Employee", refName(ctx.refs, "employee", p.employee_id)],
+        ["Date", p.attendance_date],
+        ["Status", label(p.status)],
+        ["Notes", p.notes],
+      ]),
+      notes: ["Saved as a manual override in HR attendance."],
       undo: null,
     }),
     undo: null,
