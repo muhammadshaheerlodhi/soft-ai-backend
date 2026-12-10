@@ -2,6 +2,7 @@ import type { Sql } from "../db/client.js";
 import type { Logger } from "../logger.js";
 import type { MemberContext } from "../auth/member-context.js";
 import { ApiError } from "../http/errors.js";
+import { hitRateLimits, highRiskActionRateLimitRules } from "../http/rate-limit.js";
 import type { ToolCall, ToolResult } from "../tools/execute.js";
 import {
   getAction, memberCanRun, ref,
@@ -99,6 +100,14 @@ export const PAYMENT_ACTION_NAMES = new Set([
 
 export type ActionGrantMode = "once" | "always";
 
+/** One chat-scoped Allow always grant for the Soft AI panel. */
+export interface ActionGrant {
+  id: string;
+  actionName: string;
+  label: string;
+  createdAt: string;
+}
+
 /**
  * Low-risk actions run without Confirm (the user can Undo) ONLY when the user
  * asked for exactly one thing and the AI did not read any company data in this
@@ -113,7 +122,18 @@ export function needsConfirmation(turn: TurnActions, risk: RiskLevel, hasAlwaysG
   return risk !== "low" || turn.usedReadTools || turn.proposals.length !== 1;
 }
 
-export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: number }) {
+function grantLabel(actionName: string): string {
+  const def = getAction(actionName);
+  if (def) return def.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+  return actionName.replace(/_/g, " ");
+}
+
+export function createActionService(deps: {
+  sql: Sql;
+  log: Logger;
+  undoMinutes: number;
+  highRiskLimits?: { userPerHour: number; orgPerHour: number; startPerMinute: number };
+}) {
   const { sql } = deps;
 
   async function orgToday(organizationId: string) {
@@ -227,20 +247,118 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
   async function saveAlwaysGrant(member: MemberContext, conversationId: string, actionName: string): Promise<void> {
     if (PAYMENT_ACTION_NAMES.has(actionName)) return;
     try {
-      await sql`
+      // Insert-only on conflict: only brand-new grants are audited.
+      const inserted = await sql<{ id: string }[]>`
         insert into soft_ai.conversation_action_grants
           (conversation_id, organization_id, user_id, action_name, mode)
         values (${conversationId}, ${member.organizationId}, ${member.userId}, ${actionName}, 'always')
-        on conflict (conversation_id, user_id, action_name)
-        do update set mode = 'always'`;
+        on conflict (conversation_id, user_id, action_name) do nothing
+        returning id`;
+      if (inserted[0]?.id) {
+        await logGrantActivity(
+          member,
+          "ai.grant.saved",
+          `Soft AI: Allow always for "${grantLabel(actionName)}" in this chat`,
+          conversationId,
+          actionName,
+        );
+      }
     } catch (err) {
       deps.log.warn({ err, conversationId, actionName }, "could not save Allow always grant");
     }
   }
 
+  async function logGrantActivity(
+    member: MemberContext,
+    eventType: "ai.grant.saved" | "ai.grant.revoked" | "ai.grant.revoked_all",
+    description: string,
+    conversationId: string,
+    actionName: string | null,
+  ): Promise<void> {
+    try {
+      await sql`select soft_ai.log_grant_activity(
+        ${member.organizationId}::uuid, ${member.userId}::uuid, ${eventType}, ${description},
+        ${conversationId}::uuid, ${actionName})`;
+    } catch (err) {
+      deps.log.warn({ err, conversationId, eventType }, "could not write grant Activity entry");
+    }
+  }
+
+  async function assertOwnConversation(member: MemberContext, conversationId: string): Promise<void> {
+    const [row] = await sql<{ id: string }[]>`
+      select id from soft_ai.conversations
+       where id = ${conversationId}
+         and organization_id = ${member.organizationId}
+         and user_id = ${member.userId}
+         and deleted_at is null`;
+    if (!row) throw new ApiError(404, "not_found", "Chat not found.");
+  }
+
   return {
     /** The company's "today" (its own time zone) and currency. */
     today: orgToday,
+
+    /** Allow always grants for this user in this Soft AI chat (never org-wide). */
+    async listGrants(member: MemberContext, conversationId: string): Promise<ActionGrant[]> {
+      await assertOwnConversation(member, conversationId);
+      const rows = await sql<{ id: string; action_name: string; created_at: string | Date }[]>`
+        select id, action_name, created_at
+          from soft_ai.conversation_action_grants
+         where conversation_id = ${conversationId}
+           and organization_id = ${member.organizationId}
+           and user_id = ${member.userId}
+           and mode = 'always'
+         order by created_at, action_name`;
+      return rows
+        .filter((r) => !PAYMENT_ACTION_NAMES.has(r.action_name))
+        .map((r) => ({
+          id: r.id,
+          actionName: r.action_name,
+          label: grantLabel(r.action_name),
+          createdAt: new Date(r.created_at).toISOString(),
+        }));
+    },
+
+    async revokeGrant(member: MemberContext, conversationId: string, grantId: string): Promise<{ revoked: number }> {
+      await assertOwnConversation(member, conversationId);
+      const deleted = await sql<{ action_name: string }[]>`
+        delete from soft_ai.conversation_action_grants
+         where id = ${grantId}
+           and conversation_id = ${conversationId}
+           and organization_id = ${member.organizationId}
+           and user_id = ${member.userId}
+        returning action_name`;
+      if (deleted[0]?.action_name) {
+        await logGrantActivity(
+          member,
+          "ai.grant.revoked",
+          `Soft AI: revoked Allow always for "${grantLabel(deleted[0].action_name)}" in this chat`,
+          conversationId,
+          deleted[0].action_name,
+        );
+      }
+      return { revoked: deleted.length };
+    },
+
+    async revokeAllGrants(member: MemberContext, conversationId: string): Promise<{ revoked: number }> {
+      await assertOwnConversation(member, conversationId);
+      const deleted = await sql<{ action_name: string }[]>`
+        delete from soft_ai.conversation_action_grants
+         where conversation_id = ${conversationId}
+           and organization_id = ${member.organizationId}
+           and user_id = ${member.userId}
+        returning action_name`;
+      if (deleted.length > 0) {
+        await logGrantActivity(
+          member,
+          "ai.grant.revoked_all",
+          `Soft AI: revoked ${deleted.length} Allow always grant(s) in this chat`,
+          conversationId,
+          null,
+        );
+      }
+      return { revoked: deleted.length };
+    },
 
     /** Called for each action the AI asks for during a reply. Never throws. */
     async propose(member: MemberContext, call: ToolCall, turn: TurnActions): Promise<ToolResult> {
@@ -367,6 +485,19 @@ export function createActionService(deps: { sql: Sql; log: Logger; undoMinutes: 
       if (!def) throw new ApiError(409, "conflict", "This action is no longer available.");
       if (PAYMENT_ACTION_NAMES.has(def.name)) throw new ApiError(403, "forbidden", "Soft AI cannot process or record payments.");
       if (!memberCanRun(member, def, row.params)) throw new ApiError(403, "forbidden", "Your role does not allow this action.");
+
+      // High-risk Confirm / Allow-always auto-run: shared DB counters (loops + flood protection).
+      if (row.risk_level === "high" && deps.highRiskLimits) {
+        const hit = await hitRateLimits(sql, member, highRiskActionRateLimitRules(deps.highRiskLimits));
+        if (!hit.allowed) {
+          deps.log.info({ bucket: hit.limitedBucket?.split(":")[0], action: def.name }, "high-risk action rate limited");
+          throw new ApiError(
+            429,
+            "rate_limited",
+            `Too many high-risk Soft AI actions right now. Please wait about ${hit.retryAfterSeconds} seconds and try again.`,
+          );
+        }
+      }
 
       // The records may have changed since the proposal (deleted, already approved...).
       let refs: RefInfo;

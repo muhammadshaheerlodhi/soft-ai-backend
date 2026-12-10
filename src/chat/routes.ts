@@ -74,6 +74,9 @@ const updateSchema = z
  *   POST   /v1/chat/conversations                 new chat
  *   GET    /v1/chat/conversations                 my chats (chat list), ?archived=true, ?before=<time>
  *   GET    /v1/chat/conversations/:id/messages    messages of one chat
+ *   GET    /v1/chat/conversations/:id/action-grants            Allow always list (this chat)
+ *   DELETE /v1/chat/conversations/:id/action-grants/:grantId   revoke one
+ *   DELETE /v1/chat/conversations/:id/action-grants            revoke all in this chat
  *   PATCH  /v1/chat/conversations/:id             rename / pin / archive
  *   DELETE /v1/chat/conversations/:id             delete (hidden)
  *   POST   /v1/chat/conversations/:id/messages    send a message; the reply streams back
@@ -117,6 +120,26 @@ export function registerChatRoutes(v1: Hono<AppEnv>, opts: ChatRouteOptions) {
       ? await opts.actions.listForMessages(c.get("member"), rows.filter((r) => r.role === "assistant").map((r) => r.id))
       : new Map<string, ActionCard[]>();
     return c.json({ messages: rows.map((m) => ({ ...toMessage(m), actions: cards.get(m.id) ?? [] })) });
+  });
+
+  // Allow always grants: only this user, this Soft AI chat (never org-wide).
+  v1.get("/chat/conversations/:id/action-grants", async (c) => {
+    if (!opts.actions) throw new ApiError(404, "not_found", "Actions are not enabled.");
+    const id = requireId(c.req.param("id"));
+    return c.json({ grants: await opts.actions.listGrants(c.get("member"), id) });
+  });
+
+  v1.delete("/chat/conversations/:id/action-grants/:grantId", async (c) => {
+    if (!opts.actions) throw new ApiError(404, "not_found", "Actions are not enabled.");
+    const id = requireId(c.req.param("id"));
+    const grantId = requireId(c.req.param("grantId"));
+    return c.json(await opts.actions.revokeGrant(c.get("member"), id, grantId));
+  });
+
+  v1.delete("/chat/conversations/:id/action-grants", async (c) => {
+    if (!opts.actions) throw new ApiError(404, "not_found", "Actions are not enabled.");
+    const id = requireId(c.req.param("id"));
+    return c.json(await opts.actions.revokeAllGrants(c.get("member"), id));
   });
 
   v1.patch("/chat/conversations/:id", async (c) => {

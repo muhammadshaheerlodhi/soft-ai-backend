@@ -71,7 +71,13 @@ afterAll(async () => {
 });
 
 function makeApp(provider: FakeProvider, undoMinutes = 10) {
-  const actions = createActionService({ sql: service, log, undoMinutes });
+  const actions = createActionService({
+    sql: service,
+    log,
+    undoMinutes,
+    // High enough that normal action tests never trip Phase 4 flood protection.
+    highRiskLimits: { userPerHour: 1000, orgPerHour: 5000, startPerMinute: 500 },
+  });
   return createApp({
     sql: service,
     logger: log,

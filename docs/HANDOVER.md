@@ -19,10 +19,10 @@ credits (monthly 50 / 100 / 200, packs 1,000 / 2,000 / 3,000 = $25 / $50 / $75 v
 1 year), admin pages (Soft AI Credits, Support Calls), "Talk to a person" voice calls (Pro / White Label,
 Mon-Fri 9:00-18:00, monthly minute limit).
 
-## Soft AI Phase 3 (Dec 2026)
-- Branch `feat/phase3-ops-and-fixes`: conversation notes, task/project updates, attendance, invoice PDF on email.
-- Migration `117_soft_ai_phase3_ops.sql` after 115/116. Owner runs SQL (backup first).
-- Allow always: chat-scoped grant; UI selects mode then Allow (fixes spinner-on-once bug).
+## Soft AI Phase 3–4 (Dec 2026)
+- Phase 3: conversation notes, task/project updates, attendance, invoice PDF on email (`117`).
+- Phase 4: revoke Allow always UI/API, grant Activity (`log_grant_activity`), high-risk action rate limits (`118`).
+- Allow always: chat+user only; list/revoke via `/v1/chat/conversations/:id/action-grants`.
 - Email: `attach_invoice_id` only — ERP builds PDF; send API verifies org + PDF magic bytes.
 
 ## 2. Deploy, in this order (with a backup first)
