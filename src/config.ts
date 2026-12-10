@@ -69,6 +69,10 @@ const envSchema = z
     RATE_USER_PER_MINUTE: z.coerce.number().int().min(1).default(20),
     RATE_USER_PER_DAY: z.coerce.number().int().min(1).default(500),
     RATE_ORG_PER_MINUTE: z.coerce.number().int().min(1).default(120),
+    // High-risk Soft AI action starts (Confirm / Allow always auto-run)
+    RATE_HIGH_RISK_USER_PER_HOUR: z.coerce.number().int().min(1).default(30),
+    RATE_HIGH_RISK_ORG_PER_HOUR: z.coerce.number().int().min(1).default(100),
+    RATE_ACTION_START_USER_PER_MINUTE: z.coerce.number().int().min(1).default(40),
   })
   .superRefine((env, ctx) => {
     if (env.AUTH_JWT_MODE === "secret" && (!env.SUPABASE_JWT_SECRET || env.SUPABASE_JWT_SECRET.length < 32)) {
@@ -128,7 +132,12 @@ export interface Config {
   /** null = company-data tools off. */
   tools: { maxRounds: number } | null;
   /** null = actions off (needs tools on: the AI finds records with them first). */
-  actions: { undoMinutes: number } | null;
+  actions: {
+    undoMinutes: number;
+    highRiskUserPerHour: number;
+    highRiskOrgPerHour: number;
+    actionStartPerMinute: number;
+  } | null;
   /** null = buying credits is off. */
   stripe: { secretKey: string; webhookSecret: string } | null;
   appPublicUrl: string;
@@ -172,7 +181,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     knowledge: { topK: e.KNOWLEDGE_TOP_K, minSimilarity: e.KNOWLEDGE_MIN_SIMILARITY },
     answerCacheTtlHours: e.ANSWER_CACHE_TTL_HOURS,
     tools: e.TOOLS_ENABLED === "true" ? { maxRounds: e.TOOLS_MAX_ROUNDS } : null,
-    actions: e.TOOLS_ENABLED === "true" && e.ACTIONS_ENABLED === "true" ? { undoMinutes: e.ACTION_UNDO_MINUTES } : null,
+    actions:
+      e.TOOLS_ENABLED === "true" && e.ACTIONS_ENABLED === "true"
+        ? {
+            undoMinutes: e.ACTION_UNDO_MINUTES,
+            highRiskUserPerHour: e.RATE_HIGH_RISK_USER_PER_HOUR,
+            highRiskOrgPerHour: e.RATE_HIGH_RISK_ORG_PER_HOUR,
+            actionStartPerMinute: e.RATE_ACTION_START_USER_PER_MINUTE,
+          }
+        : null,
     stripe: e.STRIPE_SECRET_KEY && e.STRIPE_WEBHOOK_SECRET ? { secretKey: e.STRIPE_SECRET_KEY, webhookSecret: e.STRIPE_WEBHOOK_SECRET } : null,
     appPublicUrl: (e.APP_PUBLIC_URL ?? splitList(e.CORS_ALLOWED_ORIGINS)[0] ?? "http://localhost:3000").replace(/\/+$/, ""),
     platformOwnerEmail: e.PLATFORM_OWNER_EMAIL?.toLowerCase(),

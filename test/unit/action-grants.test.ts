@@ -31,6 +31,10 @@ describe("Allow once / always confirmation rules", () => {
     expect(needsConfirmation({ ...emptyTurn, proposals: [{} as never] }, "medium", true)).toBe(false);
   });
 
+  it("without a grant, high risk still needs Confirm even alone", () => {
+    expect(needsConfirmation({ ...emptyTurn, proposals: [{} as never] }, "high", false)).toBe(true);
+  });
+
   it("payment action names stay blocked forever", () => {
     for (const name of PAYMENT_ACTION_NAMES) {
       expect(getAction(name)).toBeUndefined();

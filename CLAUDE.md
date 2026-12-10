@@ -7,7 +7,8 @@ Hono + Gemini service for Softoras Soft AI. Own git repo. Live: Render. Local te
 - User confirms with **Allow once** or **Allow always (this chat only)**. Grants: `soft_ai.conversation_action_grants` `(conversation_id, user_id, action_name)` — never org-wide.
 - Soft AI **never** processes or records payments (no charge card, no payment receipt, no bank transfer, no payment/receipt vouchers). Do not register payment actions.
 - Soft AI never writes ERP tables itself; the ERP panel runs `ACTION_HANDLERS` after `/v1/actions/:id/start`.
-- Migrations: `115` (grants + Phase 1), `116` (Phase 2), `117` (Phase 3: task/inbox_conversation find + project/attendance record_state). Owner runs SQL manually.
+- Migrations: `115`–`117` (ops + grants), `118` (Phase 4: grant Activity audit + scrub payment-named grants). Owner runs SQL manually.
+- Phase 4: list/revoke Allow always (chat+user only), high-risk Confirm rate limits, Activity on grant save/revoke.
 
 ## Adding a new action
 1. `src/actions/registry.ts` — definition (risk, refs, preview, undo).

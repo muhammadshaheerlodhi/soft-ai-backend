@@ -45,7 +45,18 @@ const meter = createStreamMeter({
   options: { timeoutMs: config.aiTimeoutMs },
 });
 
-const actions = config.actions ? createActionService({ sql, log: logger, undoMinutes: config.actions.undoMinutes }) : undefined;
+const actions = config.actions
+  ? createActionService({
+      sql,
+      log: logger,
+      undoMinutes: config.actions.undoMinutes,
+      highRiskLimits: {
+        userPerHour: config.actions.highRiskUserPerHour,
+        orgPerHour: config.actions.highRiskOrgPerHour,
+        startPerMinute: config.actions.actionStartPerMinute,
+      },
+    })
+  : undefined;
 
 const payments = config.stripe
   ? createStripeGateway({ secretKey: config.stripe.secretKey, webhookSecret: config.stripe.webhookSecret })
