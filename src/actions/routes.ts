@@ -44,13 +44,22 @@ export function registerActionRoutes(v1: Hono<AppEnv>, actions: ActionService) {
   };
 
   v1.post("/actions/:id/start", async (c) => {
+    // Empty body = Allow once. A present but invalid body must NOT silently fall
+    // back to "once" (that made Allow always look broken).
     let body: { grant?: "once" | "always" } | undefined;
-    try {
-      const raw = await c.req.json();
+    const rawText = await c.req.text();
+    if (rawText.trim()) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(rawText);
+      } catch {
+        throw new ApiError(400, "bad_request", "Request body must be JSON.");
+      }
       const parsed = startSchema.safeParse(raw ?? {});
-      if (parsed.success) body = parsed.data;
-    } catch {
-      body = undefined; // empty body = Confirm / Allow once
+      if (!parsed.success) {
+        throw new ApiError(400, "bad_request", parsed.error.issues[0]?.message ?? "Invalid grant.");
+      }
+      body = parsed.data;
     }
     return c.json(await actions.start(c.get("member"), id(c.req.param("id")), body));
   });

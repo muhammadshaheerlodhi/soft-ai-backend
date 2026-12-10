@@ -235,7 +235,7 @@ export function registerChatRoutes(v1: Hono<AppEnv>, opts: ChatRouteOptions) {
       description: t.description,
       parameters: toJsonSchema(t.parameters),
     }));
-    const turn: TurnActions = { proposals: [], usedReadTools: false };
+    const turn: TurnActions = { proposals: [], usedReadTools: false, conversationId: id };
     if (userActions.length && last && opts.actions) {
       // Dates like "today" or "next Friday" need the company's own date.
       turn.today = await opts.actions.today(me.organizationId);

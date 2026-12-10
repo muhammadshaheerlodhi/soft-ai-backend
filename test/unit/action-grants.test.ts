@@ -70,8 +70,26 @@ describe("Allow once / always confirmation rules", () => {
       expect(getAction(name), name).toBeTruthy();
     }
     expect(getAction("approve_expense")!.risk).toBe("high");
+    expect(getAction("approve_expense")!.anyPermission).toEqual(["accounting.approve"]);
     expect(getAction("create_and_post_journal_entry")!.risk).toBe("high");
     expect(getAction("confirm_goods_receipt")!.risk).toBe("high");
+  });
+
+  it("Phase 3 ops actions are registered", () => {
+    for (const name of [
+      "add_conversation_note",
+      "update_task_status",
+      "update_task",
+      "update_project_status",
+      "mark_attendance",
+    ]) {
+      expect(getAction(name), name).toBeTruthy();
+    }
+    expect(getAction("add_conversation_note")!.risk).toBe("low");
+    expect(getAction("update_task_status")!.risk).toBe("low");
+    expect(getAction("mark_attendance")!.risk).toBe("medium");
+    const email = getAction("send_conversation_email")!;
+    expect(email.parameters.shape.attach_invoice_id).toBeTruthy();
   });
 
   it("delete_record requires the module permission for that record type only", () => {

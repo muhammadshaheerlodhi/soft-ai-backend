@@ -144,13 +144,19 @@ describe("action registry", () => {
     for (const a of ACTIONS) {
       expect(() => toJsonSchema(a.parameters)).not.toThrow();
       expect(a.anyPermission.length).toBeGreaterThan(0);
-      if (a.risk === "high") expect(a.undo).not.toBeNull(); // first batch: everything can be undone
+      // High-risk may be irreversible (email, delete, posts) — undo is optional.
+      if (a.undo) expect(["delete", "restore_status"]).toContain(a.undo.kind);
     }
   });
 
   it("a matrix role with sales view+create is offered exactly the sales create actions", async () => {
     const member = await loadMemberContext(service, f.orgA, creatorA);
-    expect(actionsFor(member!).map((a) => a.name).sort()).toEqual(["create_draft_invoice", "create_quotation"]);
+    expect(actionsFor(member!).map((a) => a.name).sort()).toEqual([
+      "create_draft_invoice",
+      "create_quotation",
+      "post_invoice",
+      "send_conversation_email",
+    ]);
     const sales = await loadMemberContext(service, f.orgA, f.salesA); // sales.view only
     expect(actionsFor(sales!)).toEqual([]);
   });
